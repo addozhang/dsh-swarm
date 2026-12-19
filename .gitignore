@@ -1,0 +1,13 @@
+node_modules/
+lib/
+.DS_Store
+*.db
+*.db-shm
+*.db-wal
+coverage/
+.vitest/
+.e2e-*/
+.env
+.env.*
+.credentials.yaml
+*.log

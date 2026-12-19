@@ -1,0 +1,6 @@
+# dsh-swarm bundle layer: mounts the Host + Web Client plugin without replacing `agent-loop`.
+# For single-session external harness routing and Super-Agent orchestration, also pass the
+# opt-in overlay: `--patch <path-to-dsh-swarm>/cordis.agent-router.patch.yml`.
+- insert:
+    - id: dsh-swarm
+      name: dsh-swarm

@@ -1,0 +1,17 @@
+# Opt-in M2 agent-router overlay for `dsh-swarm`.
+#
+# Replaces the default `agent-loop` row with `dsh-swarm/agent-router`, which
+# delegates default/native sessions to the captured native `AgentLoop` factory
+# and routes external-harness sessions (`mode: 'single'`, `harnessId !== 'dsh-native'`)
+# to `ExternalHarnessAgent`.
+#
+# Usage:
+#   dsh web --patch /path/to/dsh-swarm/cordis.agent-router.patch.yml
+
+- id: agent-loop
+  disabled: true
+
+- insert:
+    - id: dsh-swarm-agent-router
+      name: dsh-swarm/agent-router
+      config: {}
