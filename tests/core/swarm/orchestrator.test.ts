@@ -23,6 +23,7 @@ import { SwarmStorage } from '../../../src/core/storage/db.ts'
 import { BoardServer } from '../../../src/core/swarm/board-server.ts'
 import {
   isDoneBoardMessage,
+  mergeTokenUsage,
   parseBoardMentions,
   SwarmOrchestrator,
 } from '../../../src/core/swarm/orchestrator.ts'
@@ -322,7 +323,9 @@ describe('SwarmOrchestrator (M3 core)', () => {
         pendingPermissions: 0,
         totalMessages: 6, // 1 goal + 4 messages in s1, 1 goal in s2
         totalDone: 1,
+        totalTokens: 0,
         workersByHarness: { opencode: 2, pi: 1 },
+        tokensByHarness: {},
       })
 
       const entry1 = overview.entries.find((e) => e.swarm.id === s1.id)!
@@ -873,6 +876,195 @@ describe('SwarmOrchestrator (M3 core)', () => {
       await orchestrator.dispose()
       storage.close()
     }
+  })
+
+  it('aggregates per-worker and swarm TokenUsage without double-counting, persists across restart, and populates getOverview() token totals', async () => {
+    // Pure mergeTokenUsage check: sums billed tokens, replaces context window
+    const merged = mergeTokenUsage(
+      { inputTokens: 100, outputTokens: 20, cachedReadTokens: 50, totalTokens: 170, contextUsed: 1200, contextSize: 200_000 },
+      { inputTokens: 200, outputTokens: 30, thoughtTokens: 10, totalTokens: 230, contextUsed: 3400, contextSize: 200_000 },
+    )
+    expect(merged).toEqual({
+      inputTokens: 300,
+      outputTokens: 50,
+      thoughtTokens: 10,
+      cachedReadTokens: 50,
+      totalTokens: 400,
+      contextUsed: 3400,
+      contextSize: 200_000,
+    })
+
+    const dir = await makeTempDir('dsh-swarm-tokens-')
+    const dbPath = join(dir, 'swarm.db')
+    const storage = new SwarmStorage(dbPath)
+    const permissionBroker = new PermissionBroker()
+    const worktreeManager = new WorktreeManager()
+    storage.saveHarness(makeHarness('opencode', 'acp-stdio'))
+    storage.saveHarness(makeHarness('pi', 'pi-rpc'))
+    storage.saveHarness(makeHarness('agy', 'acp-stdio'))
+
+    const makeUsageDriver = (transport: HarnessConfig['transport']): HarnessDriver => ({
+      transport,
+      probe: async (cfg) => makeProbe(cfg.id, transport === 'acp-stdio'),
+      openSession: async (req) => ({
+        sessionId: `${req.config.id}-tok-1`,
+        harnessId: req.config.id,
+        cwd: req.cwd,
+        configOptions: () => [],
+        prompt: async (): Promise<PromptTurnResult> => {
+          const ts = Date.now()
+          if (req.config.id === 'opencode') {
+            // Emits BOTH live usage_update (with billed+context) AND PromptTurnResult.usage -> must NOT double-count!
+            req.onEvent?.({
+              type: 'usage_update',
+              usage: { inputTokens: 1000, outputTokens: 200, totalTokens: 1200, contextUsed: 1500, contextSize: 200_000 },
+              timestamp: ts,
+            })
+            return {
+              stopReason: 'end_turn',
+              text: '',
+              usage: {
+                inputTokens: 1000,
+                outputTokens: 200,
+                cachedReadTokens: 300,
+                totalTokens: 1500,
+                contextUsed: 1500,
+                contextSize: 200_000,
+              },
+            }
+          }
+          if (req.config.id === 'pi') {
+            return {
+              stopReason: 'end_turn',
+              text: '',
+              usage: { inputTokens: 400, outputTokens: 100, thoughtTokens: 40, totalTokens: 500 },
+            }
+          }
+          // agy reports context occupancy ONLY (no billed totalTokens)
+          req.onEvent?.({
+            type: 'usage_update',
+            usage: { contextUsed: 8000, contextSize: 128_000 },
+            timestamp: ts,
+          })
+          return {
+            stopReason: 'end_turn',
+            text: '',
+            usage: { contextUsed: 8000, contextSize: 128_000 },
+          }
+        },
+        steer: async () => {},
+        cancel: async () => {},
+        setConfigOption: async () => [],
+        close: async () => {},
+      }),
+      dispose: async () => {},
+    })
+
+    const registry = new HarnessRegistry({
+      storage,
+      drivers: [makeUsageDriver('acp-stdio'), makeUsageDriver('pi-rpc')],
+    })
+    const orchestrator = new SwarmOrchestrator({
+      storage,
+      registry,
+      worktreeManager,
+      permissionBroker,
+    })
+
+    const swarm = await orchestrator.startSwarm({
+      sessionId: 'sess-tok-1',
+      title: 'Token Swarm',
+      goal: 'Track tokens',
+      cwd: process.cwd(),
+      spawnParticipants: false,
+    })
+
+    const wOc = await orchestrator.spawnWorker(swarm.id, {
+      name: 'oc-worker',
+      role: 'Coder',
+      harnessId: 'opencode',
+      brief: 'Turn 1',
+      worktreePolicy: 'inherit',
+    })
+    await orchestrator.spawnWorker(swarm.id, {
+      name: 'pi-worker',
+      role: 'Tester',
+      harnessId: 'pi',
+      brief: 'Turn 1',
+      worktreePolicy: 'inherit',
+    })
+    await orchestrator.spawnWorker(swarm.id, {
+      name: 'agy-worker',
+      role: 'ContextOnly',
+      harnessId: 'agy',
+      brief: 'Turn 1',
+      worktreePolicy: 'inherit',
+    })
+
+    await waitFor(() => {
+      const snap = orchestrator.getSwarm(swarm.id)
+      return Boolean(snap && snap.workers.length === 3 && snap.workers.every((w) => w.state === 'waiting'))
+    })
+
+    // Run a 2nd turn on opencode to confirm cumulative summing across turns
+    await orchestrator.steerWorker(swarm.id, wOc.id, 'Turn 2', 'follow_up')
+    await waitFor(() => orchestrator.getSwarm(swarm.id)?.workers.find((w) => w.id === wOc.id)?.turnCount === 2)
+    await waitFor(() => orchestrator.getSwarm(swarm.id)?.workers.find((w) => w.id === wOc.id)?.state === 'waiting')
+
+    const snap = orchestrator.getSwarm(swarm.id)!
+    const ocSnap = snap.workers.find((w) => w.name === 'oc-worker')!
+    const piSnap = snap.workers.find((w) => w.name === 'pi-worker')!
+    const agySnap = snap.workers.find((w) => w.name === 'agy-worker')!
+
+    // 2 turns of opencode: 2 * 1500 = 3000 (not double-counted by usage_update!)
+    expect(ocSnap.usage).toEqual({
+      inputTokens: 2000,
+      outputTokens: 400,
+      cachedReadTokens: 600,
+      totalTokens: 3000,
+      contextUsed: 1500,
+      contextSize: 200_000,
+    })
+    expect(piSnap.usage).toEqual({
+      inputTokens: 400,
+      outputTokens: 100,
+      thoughtTokens: 40,
+      totalTokens: 500,
+    })
+    // Context-only worker keeps contextUsed/contextSize without fabricating totalTokens
+    expect(agySnap.usage).toEqual({ contextUsed: 8000, contextSize: 128_000 })
+
+    // Swarm aggregate sums billed counters only (omits contextUsed/contextSize)
+    expect(snap.usage).toEqual({
+      inputTokens: 2400,
+      outputTokens: 500,
+      thoughtTokens: 40,
+      cachedReadTokens: 600,
+      totalTokens: 3500,
+    })
+
+    const overview = orchestrator.getOverview()
+    expect(overview.totals.totalTokens).toBe(3500)
+    expect(overview.totals.tokensByHarness).toEqual({ opencode: 3000, pi: 500 })
+    expect(overview.entries[0]?.totalTokens).toBe(3500)
+
+    await orchestrator.dispose()
+    storage.close()
+
+    // Reload from SQLite and verify persisted usage hydrates intact!
+    const storage2 = new SwarmStorage(dbPath)
+    const orchestrator2 = new SwarmOrchestrator({
+      storage: storage2,
+      registry: new HarnessRegistry({ storage: storage2, drivers: [] }),
+      worktreeManager,
+      permissionBroker: new PermissionBroker(),
+    })
+    const hydrated = orchestrator2.getSwarm(swarm.id)!
+    expect(hydrated.usage?.totalTokens).toBe(3500)
+    expect(orchestrator2.getOverview().totals.tokensByHarness).toEqual({ opencode: 3000, pi: 500 })
+
+    await orchestrator2.dispose()
+    storage2.close()
   })
 })
 

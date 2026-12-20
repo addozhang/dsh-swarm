@@ -2299,3 +2299,23 @@
   justify-content: flex-end;
   gap: 8px;
 }
+
+/* Token usage badges (tokens only; no currency/cost) */
+.dsh-swarm-token-badge {
+  display: inline-flex;
+  align-items: center;
+}
+
+.dsh-swarm-dir-card__stats {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.dsh-swarm-topo__inspector-usage {
+  font-size: 11.5px;
+  color: var(--swarm-text-tertiary);
+  font-family: var(--dsh-font-family-code, ui-monospace, SFMono-Regular, Menlo, monospace);
+  line-height: 1.4;
+}

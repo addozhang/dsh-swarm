@@ -38,7 +38,11 @@ import {
 import { useI18n } from '../i18n/context.tsx'
 import {
   formatModelDisplayLabel,
+  formatTokenCount,
+  formatTokenUsageSummary,
+  formatTokenUsageTooltip,
   isAcpTransport,
+  resolveEffectiveTotalTokens,
 } from './format.ts'
 import { shortHarnessLabel } from './HarnessComposerSeat.tsx'
 
@@ -722,6 +726,8 @@ export function SwarmDashboardView({
   ).length
   const waitingCount = swarm.workers.filter((w) => w.state === 'waiting').length
   const approvalsCount = swarm.pendingPermissions.length
+  const swarmTotalTokens = resolveEffectiveTotalTokens(swarm.usage)
+  const swarmTokensTooltip = formatTokenUsageTooltip(swarm.usage, t)
   const selectedModalHarness = harnessById.get(workerHarnessId)
   const modalIsAcp =
     selectedModalHarness !== undefined && isAcpTransport(selectedModalHarness.config.transport)
@@ -740,6 +746,17 @@ export function SwarmDashboardView({
           <div className="dsh-swarm-overview__title-row">
             <h3 className="dsh-swarm-detail__title">{swarm.title}</h3>
             <Tag tone={swarmStatusTone(swarm.status)}>{t(`swarm.status.${swarm.status}`)}</Tag>
+            {swarmTotalTokens !== undefined && swarmTotalTokens > 0 && (
+              <span
+                className="dsh-swarm-token-badge"
+                data-swarm-total-tokens=""
+                title={swarmTokensTooltip}
+              >
+                <Tag tone="quiet">
+                  {t('tokens.workersPill', { count: formatTokenCount(swarmTotalTokens) })}
+                </Tag>
+              </span>
+            )}
             <span className="dsh-swarm-overview__metrics">
               {t('dock.workingWaiting', { working: workingCount, waiting: waitingCount })}
               {approvalsCount > 0 ? ` · ${t('dock.approvals', { count: approvalsCount })}` : ''}
@@ -816,6 +833,8 @@ export function SwarmDashboardView({
                     worker.harnessId,
                   )
                   const isAlive = worker.state !== 'killed'
+                  const workerTokenSummary = formatTokenUsageSummary(worker.usage, t)
+                  const workerTokenTooltip = formatTokenUsageTooltip(worker.usage, t)
                   return (
                     <div
                       key={worker.id}
@@ -854,6 +873,15 @@ export function SwarmDashboardView({
                           <Tag tone="quiet">{formatModelDisplayLabel(worker.model)}</Tag>
                         )}
                         <Tag tone="quiet">{worker.turnCount}t</Tag>
+                        {workerTokenSummary !== null && (
+                          <span
+                            className="dsh-swarm-token-badge"
+                            data-swarm-worker-tokens={worker.id}
+                            title={workerTokenTooltip}
+                          >
+                            <Tag tone="quiet">{workerTokenSummary}</Tag>
+                          </span>
+                        )}
                       </div>
 
                       <div className="dsh-swarm-worker-card__meta">

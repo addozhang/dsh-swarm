@@ -42,6 +42,7 @@ import type {
   PermissionPolicy,
   ProbeOptions,
   PromptTurnResult,
+  TokenUsage,
 } from './types.ts'
 
 const EMPTY_CAPABILITIES: HarnessCapabilities = {
@@ -265,6 +266,50 @@ function normalizeToolStatus(raw: unknown): 'pending' | 'in_progress' | 'complet
   return 'pending'
 }
 
+function parseFiniteNonNegative(raw: unknown): number | undefined {
+  return typeof raw === 'number' && Number.isFinite(raw) && raw >= 0 ? raw : undefined
+}
+
+/** Parses experimental ACP `PromptResponse.usage` into a normalized `TokenUsage` (tokens only; no cost). */
+export function normalizeAcpPromptUsage(raw: unknown): TokenUsage | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const rec = raw as Record<string, unknown>
+  const inputTokens = parseFiniteNonNegative(rec.inputTokens)
+  const outputTokens = parseFiniteNonNegative(rec.outputTokens)
+  const thoughtTokens = parseFiniteNonNegative(rec.thoughtTokens)
+  const cachedReadTokens = parseFiniteNonNegative(rec.cachedReadTokens)
+  const cachedWriteTokens = parseFiniteNonNegative(rec.cachedWriteTokens)
+  const explicitTotal = parseFiniteNonNegative(rec.totalTokens)
+
+  const hasComponent =
+    inputTokens !== undefined ||
+    outputTokens !== undefined ||
+    thoughtTokens !== undefined ||
+    cachedReadTokens !== undefined ||
+    cachedWriteTokens !== undefined
+
+  if (!hasComponent && explicitTotal === undefined) {
+    return undefined
+  }
+
+  const totalTokens =
+    explicitTotal ??
+    (inputTokens ?? 0) +
+      (outputTokens ?? 0) +
+      (thoughtTokens ?? 0) +
+      (cachedReadTokens ?? 0) +
+      (cachedWriteTokens ?? 0)
+
+  return {
+    ...(inputTokens !== undefined ? { inputTokens } : {}),
+    ...(outputTokens !== undefined ? { outputTokens } : {}),
+    ...(thoughtTokens !== undefined ? { thoughtTokens } : {}),
+    ...(cachedReadTokens !== undefined ? { cachedReadTokens } : {}),
+    ...(cachedWriteTokens !== undefined ? { cachedWriteTokens } : {}),
+    totalTokens,
+  }
+}
+
 /** Normalizes an ACP `session/update` notification into a `NormalizedAgentEvent`. */
 export function normalizeAcpUpdate(notification: SessionNotification): NormalizedAgentEvent | undefined {
   const timestamp = new Date().toISOString()
@@ -327,6 +372,21 @@ export function normalizeAcpUpdate(notification: SessionNotification): Normalize
       timestamp,
     }
   }
+  if (kind === 'usage_update') {
+    const contextUsed = parseFiniteNonNegative(update.used)
+    const contextSize = parseFiniteNonNegative(update.size)
+    if (contextUsed === undefined && contextSize === undefined) {
+      return undefined
+    }
+    return {
+      type: 'usage_update',
+      usage: {
+        ...(contextUsed !== undefined ? { contextUsed } : {}),
+        ...(contextSize !== undefined ? { contextSize } : {}),
+      },
+      timestamp,
+    }
+  }
   return undefined
 }
 
@@ -370,6 +430,7 @@ interface SessionListener {
   readonly onPermissionRequest?: (request: import('./types.ts').PermissionRequest) => Promise<PermissionDecision>
   readonly onConfigOptions?: (options: ConfigOption[]) => void
   onChunk?: (text: string) => void
+  onUsage?: (usage: TokenUsage) => void
 }
 
 interface PooledAcpProcess {
@@ -968,7 +1029,16 @@ export class AcpDriver implements HarnessDriver {
         }
         inFlight = true
         const chunks: string[] = []
+        let latestContext: Pick<TokenUsage, 'contextUsed' | 'contextSize'> | undefined
         listener.onChunk = (chunk) => chunks.push(chunk)
+        listener.onUsage = (usage) => {
+          if (usage.contextUsed !== undefined || usage.contextSize !== undefined) {
+            latestContext = {
+              ...(usage.contextUsed !== undefined ? { contextUsed: usage.contextUsed } : {}),
+              ...(usage.contextSize !== undefined ? { contextSize: usage.contextSize } : {}),
+            }
+          }
+        }
         request.onEvent?.({ type: 'turn_start', timestamp: new Date().toISOString() })
 
         const onAbort = (): void => {
@@ -982,13 +1052,23 @@ export class AcpDriver implements HarnessDriver {
             sessionId,
             prompt: [{ type: 'text', text }],
           })
+          const turnTokens = normalizeAcpPromptUsage((response as { usage?: unknown }).usage)
+          const usage: TokenUsage | undefined =
+            turnTokens || latestContext
+              ? {
+                  ...(turnTokens ?? {}),
+                  ...(latestContext ?? {}),
+                }
+              : undefined
           const result: PromptTurnResult = {
             stopReason: response.stopReason,
             text: chunks.join(''),
+            ...(usage ? { usage } : {}),
           }
           request.onEvent?.({
             type: 'turn_end',
             stopReason: response.stopReason,
+            ...(usage ? { usage } : {}),
             timestamp: new Date().toISOString(),
           })
           return result
@@ -1000,16 +1080,19 @@ export class AcpDriver implements HarnessDriver {
             type: 'turn_end',
             stopReason,
             error: wasCancelled ? undefined : message,
+            ...(latestContext ? { usage: latestContext } : {}),
             timestamp: new Date().toISOString(),
           })
           return {
             stopReason,
             text: chunks.join(''),
             error: wasCancelled ? undefined : message,
+            ...(latestContext ? { usage: latestContext } : {}),
           }
         } finally {
           signal?.removeEventListener('abort', onAbort)
           listener.onChunk = undefined
+          listener.onUsage = undefined
           inFlight = false
         }
       }
@@ -1149,6 +1232,8 @@ export class AcpDriver implements HarnessDriver {
           listener.onChunk?.(event.text)
         } else if (event.type === 'config_options_updated') {
           listener.onConfigOptions?.([...event.configOptions])
+        } else if (event.type === 'usage_update') {
+          listener.onUsage?.(event.usage)
         }
         listener.onEvent?.(event)
       })

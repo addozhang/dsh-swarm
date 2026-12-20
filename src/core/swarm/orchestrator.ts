@@ -34,6 +34,7 @@ import type {
   SwarmWorkerTraceItem,
   SwarmWsEvent,
   TeamParticipantConfig,
+  TokenUsage,
   WorktreePolicy,
 } from '../harness/types.ts'
 import type { BoardMessageRecord, SwarmRecord, SwarmStorage, SwarmWorkerRecord } from '../storage/db.ts'
@@ -151,6 +152,119 @@ export function parseBoardMentions(text: string): string[] {
 /** Detect `[done]` deliverable marker in board message text. */
 export function isDoneBoardMessage(text: string): boolean {
   return DONE_PATTERN.test(text)
+}
+
+function safeNonNegTokenCount(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0
+    ? Math.trunc(value)
+    : undefined
+}
+
+function sumOptionalCounts(a: number | undefined, b: number | undefined): number | undefined {
+  if (a === undefined && b === undefined) return undefined
+  return (a ?? 0) + (b ?? 0)
+}
+
+function sanitizeTokenUsage(raw: unknown): TokenUsage | undefined {
+  if (raw === null || typeof raw !== 'object') return undefined
+  const rec = raw as Record<string, unknown>
+  const inputTokens = safeNonNegTokenCount(rec['inputTokens'])
+  const outputTokens = safeNonNegTokenCount(rec['outputTokens'])
+  const thoughtTokens = safeNonNegTokenCount(rec['thoughtTokens'])
+  const cachedReadTokens = safeNonNegTokenCount(rec['cachedReadTokens'])
+  const cachedWriteTokens = safeNonNegTokenCount(rec['cachedWriteTokens'])
+  const explicitTotal = safeNonNegTokenCount(rec['totalTokens'])
+  const contextUsed = safeNonNegTokenCount(rec['contextUsed'])
+  const contextSize = safeNonNegTokenCount(rec['contextSize'])
+
+  const hasBilledComponents =
+    inputTokens !== undefined
+    || outputTokens !== undefined
+    || cachedReadTokens !== undefined
+    || cachedWriteTokens !== undefined
+  const totalTokens =
+    explicitTotal
+    ?? (hasBilledComponents
+      ? (inputTokens ?? 0) + (outputTokens ?? 0) + (cachedReadTokens ?? 0) + (cachedWriteTokens ?? 0)
+      : undefined)
+
+  if (
+    inputTokens === undefined
+    && outputTokens === undefined
+    && thoughtTokens === undefined
+    && cachedReadTokens === undefined
+    && cachedWriteTokens === undefined
+    && totalTokens === undefined
+    && contextUsed === undefined
+    && contextSize === undefined
+  ) {
+    return undefined
+  }
+
+  return {
+    ...(inputTokens !== undefined ? { inputTokens } : {}),
+    ...(outputTokens !== undefined ? { outputTokens } : {}),
+    ...(thoughtTokens !== undefined ? { thoughtTokens } : {}),
+    ...(cachedReadTokens !== undefined ? { cachedReadTokens } : {}),
+    ...(cachedWriteTokens !== undefined ? { cachedWriteTokens } : {}),
+    ...(totalTokens !== undefined ? { totalTokens } : {}),
+    ...(contextUsed !== undefined ? { contextUsed } : {}),
+    ...(contextSize !== undefined ? { contextSize } : {}),
+  }
+}
+
+/**
+ * Pure cumulative token merger: sums cumulative billed counters (`inputTokens`,
+ * `outputTokens`, `thoughtTokens`, `cachedReadTokens`, `cachedWriteTokens`, `totalTokens`)
+ * while replacing `contextUsed` / `contextSize` with the latest context-window snapshot.
+ */
+export function mergeTokenUsage(
+  prev: TokenUsage | undefined,
+  delta: TokenUsage | undefined,
+): TokenUsage | undefined {
+  const cleanPrev = sanitizeTokenUsage(prev)
+  const cleanDelta = sanitizeTokenUsage(delta)
+  if (cleanPrev === undefined) return cleanDelta
+  if (cleanDelta === undefined) return cleanPrev
+
+  const inputTokens = sumOptionalCounts(cleanPrev.inputTokens, cleanDelta.inputTokens)
+  const outputTokens = sumOptionalCounts(cleanPrev.outputTokens, cleanDelta.outputTokens)
+  const thoughtTokens = sumOptionalCounts(cleanPrev.thoughtTokens, cleanDelta.thoughtTokens)
+  const cachedReadTokens = sumOptionalCounts(cleanPrev.cachedReadTokens, cleanDelta.cachedReadTokens)
+  const cachedWriteTokens = sumOptionalCounts(cleanPrev.cachedWriteTokens, cleanDelta.cachedWriteTokens)
+  const totalTokens = sumOptionalCounts(cleanPrev.totalTokens, cleanDelta.totalTokens)
+  const contextUsed = cleanDelta.contextUsed ?? cleanPrev.contextUsed
+  const contextSize = cleanDelta.contextSize ?? cleanPrev.contextSize
+
+  return {
+    ...(inputTokens !== undefined ? { inputTokens } : {}),
+    ...(outputTokens !== undefined ? { outputTokens } : {}),
+    ...(thoughtTokens !== undefined ? { thoughtTokens } : {}),
+    ...(cachedReadTokens !== undefined ? { cachedReadTokens } : {}),
+    ...(cachedWriteTokens !== undefined ? { cachedWriteTokens } : {}),
+    ...(totalTokens !== undefined ? { totalTokens } : {}),
+    ...(contextUsed !== undefined ? { contextUsed } : {}),
+    ...(contextSize !== undefined ? { contextSize } : {}),
+  }
+}
+
+/** Aggregate cumulative token counters across all workers in a Swarm (omitting per-worker context windows). */
+function aggregateSwarmTokenUsage(workers: readonly SwarmWorkerSnapshot[]): TokenUsage | undefined {
+  let acc: TokenUsage | undefined
+  for (const worker of workers) {
+    const u = worker.usage
+    if (!u) continue
+    const billedOnly: TokenUsage = {
+      ...(u.inputTokens !== undefined ? { inputTokens: u.inputTokens } : {}),
+      ...(u.outputTokens !== undefined ? { outputTokens: u.outputTokens } : {}),
+      ...(u.thoughtTokens !== undefined ? { thoughtTokens: u.thoughtTokens } : {}),
+      ...(u.cachedReadTokens !== undefined ? { cachedReadTokens: u.cachedReadTokens } : {}),
+      ...(u.cachedWriteTokens !== undefined ? { cachedWriteTokens: u.cachedWriteTokens } : {}),
+      ...(u.totalTokens !== undefined ? { totalTokens: u.totalTokens } : {}),
+    }
+    acc = mergeTokenUsage(acc, billedOnly)
+  }
+  return acc
 }
 
 function sanitizeWorkerName(raw: string, fallback: string): string {
@@ -356,7 +470,9 @@ export class SwarmOrchestrator {
     let pendingPermissions = 0
     let totalMessages = 0
     let totalDone = 0
+    let totalTokens = 0
     const workersByHarness: Record<string, number> = {}
+    const tokensByHarness: Record<string, number> = {}
     const entries: SwarmOverviewEntry[] = []
 
     for (const swarm of swarms) {
@@ -374,7 +490,13 @@ export class SwarmOrchestrator {
           waitingWorkers += 1
         }
         workersByHarness[worker.harnessId] = (workersByHarness[worker.harnessId] ?? 0) + 1
+        const workerBilled = worker.usage?.totalTokens
+        if (typeof workerBilled === 'number' && workerBilled > 0) {
+          tokensByHarness[worker.harnessId] = (tokensByHarness[worker.harnessId] ?? 0) + workerBilled
+        }
       }
+      const swarmTokens = swarm.usage?.totalTokens ?? 0
+      totalTokens += swarmTokens
 
       const messages = this.listBoardMessages(swarm.id, 0, 10_000)
       const messageCount = messages.length
@@ -522,6 +644,7 @@ export class SwarmOrchestrator {
         swarm,
         messageCount,
         doneCount,
+        totalTokens: swarmTokens,
         edges,
       })
     }
@@ -537,7 +660,9 @@ export class SwarmOrchestrator {
         pendingPermissions,
         totalMessages,
         totalDone,
+        totalTokens,
         workersByHarness,
+        tokensByHarness,
       },
       entries,
     }
@@ -1267,6 +1392,9 @@ export class SwarmOrchestrator {
           startedAt: typeof meta['startedAt'] === 'number' ? meta['startedAt'] : toTimestampMs(wRec.updatedAt),
           updatedAt: toTimestampMs(wRec.updatedAt),
           turnCount: typeof meta['turnCount'] === 'number' ? meta['turnCount'] : 0,
+          ...(sanitizeTokenUsage(meta['usage']) !== undefined
+            ? { usage: sanitizeTokenUsage(meta['usage'])! }
+            : {}),
           ...(typeof meta['error'] === 'string' ? { error: meta['error'] } : {}),
           pendingPermissionCount: 0,
         }
@@ -1482,6 +1610,17 @@ export class SwarmOrchestrator {
       try {
         const result = await worker.handle.prompt(nextPrompt, abort.signal)
         worker.streamingTraceByKind = {}
+
+        if (result.usage !== undefined) {
+          const mergedUsage = mergeTokenUsage(worker.snapshot.usage, result.usage)
+          if (mergedUsage !== undefined) {
+            worker.snapshot = {
+              ...worker.snapshot,
+              usage: mergedUsage,
+              updatedAt: Date.now(),
+            }
+          }
+        }
 
         if (result.text.trim().length > 0 && !this.hasRecentMessageTrace(worker, result.text)) {
           this.pushTrace(rt, worker, {
@@ -1725,6 +1864,31 @@ export class SwarmOrchestrator {
         })
         break
       }
+      case 'usage_update': {
+        // Apply ONLY context-window occupancy (`contextUsed` / `contextSize`) on live `usage_update`
+        // so cumulative billed turn tokens are merged exactly once when `handle.prompt()` resolves.
+        const ctxUsed = safeNonNegTokenCount(event.usage.contextUsed)
+        const ctxSize = safeNonNegTokenCount(event.usage.contextSize)
+        if (ctxUsed !== undefined || ctxSize !== undefined) {
+          const prev = worker.snapshot.usage
+          if (prev?.contextUsed !== ctxUsed || prev?.contextSize !== ctxSize) {
+            const nextUsage = mergeTokenUsage(prev, {
+              ...(ctxUsed !== undefined ? { contextUsed: ctxUsed } : {}),
+              ...(ctxSize !== undefined ? { contextSize: ctxSize } : {}),
+            })
+            if (nextUsage !== undefined) {
+              worker.snapshot = {
+                ...worker.snapshot,
+                usage: nextUsage,
+                updatedAt: ts,
+              }
+              this.persistWorker(worker)
+              this.emitSwarmUpdated(rt)
+            }
+          }
+        }
+        break
+      }
       case 'error': {
         this.pushTrace(rt, worker, {
           kind: 'error',
@@ -1938,6 +2102,8 @@ export class SwarmOrchestrator {
   }
 
   private toSwarmSnapshot(rt: SwarmRuntime): SwarmSnapshot {
+    const workers = [...rt.workers.values()].map((w) => ({ ...w.snapshot }))
+    const usage = aggregateSwarmTokenUsage(workers)
     return {
       id: rt.id,
       sessionId: rt.sessionId,
@@ -1947,9 +2113,10 @@ export class SwarmOrchestrator {
       coordinatorHarnessId: rt.coordinatorHarnessId,
       sourceCwd: rt.sourceCwd,
       threads: rt.threads.map((t) => ({ ...t, workerNames: [...t.workerNames] })),
-      workers: [...rt.workers.values()].map((w) => ({ ...w.snapshot })),
+      workers,
       pendingPermissions: [...rt.pendingPermissions.values()],
       boardHead: rt.boardHead,
+      ...(usage !== undefined ? { usage } : {}),
       createdAt: rt.createdAt,
       updatedAt: rt.updatedAt,
     }
@@ -2000,6 +2167,7 @@ export class SwarmOrchestrator {
         lastMessageSeq: snap.lastMessageSeq,
         startedAt: snap.startedAt,
         turnCount: snap.turnCount,
+        ...(snap.usage !== undefined ? { usage: snap.usage } : {}),
         ...(snap.error !== undefined ? { error: snap.error } : {}),
       },
       updatedAt: new Date(snap.updatedAt).toISOString(),

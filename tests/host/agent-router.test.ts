@@ -697,9 +697,12 @@ describe('SwarmAgentRouter & ExternalHarnessAgent', () => {
         usage: {
           inputTokens: 120,
           outputTokens: 30,
-          totalTokens: 150,
+          cachedReadTokens: 40,
+          cachedWriteTokens: 10,
+          thoughtTokens: 12,
+          totalTokens: 200,
         },
-      } as PromptTurnResult),
+      }),
       steer: async () => {},
       cancel: async () => {},
       setConfigOption: setConfigOptionSpy,
@@ -759,7 +762,10 @@ describe('SwarmAgentRouter & ExternalHarnessAgent', () => {
     expect((assistantEv?.data as { usage?: unknown }).usage).toEqual({
       inputTokens: 120,
       outputTokens: 30,
-      totalTokens: 150,
+      cacheReadTokens: 40,
+      cacheWriteTokens: 10,
+      reasoningTokens: 12,
+      totalTokens: 200,
     })
 
     await agent.closeExternal()

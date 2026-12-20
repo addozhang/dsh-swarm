@@ -282,40 +282,48 @@ function isSafeNonNegativeInt(value: unknown): value is number {
 }
 
 /**
- * Extract exact provider-reported `TokenUsage` from a `PromptTurnResult` if a driver attached one.
- * Returns `undefined` when absent or incomplete so DSH's `deriveTurnTokenUsage` never sees fabricated counts.
+ * Extract exact provider-reported `TokenUsage` from a `PromptTurnResult` and map
+ * harness/ACP fields (`cachedReadTokens`, `cachedWriteTokens`, `thoughtTokens`) into
+ * DSH's canonical V4 `assistant/message` `TokenUsage` shape (`inputTokens`, `outputTokens`,
+ * `cacheReadTokens`, `cacheWriteTokens`, `reasoningTokens`, `totalTokens`) so both
+ * DSH's `tokenUsage` projection (`StatsPills`) and `deriveTurnTokenUsage` (`TurnUsagePanel`)
+ * attribute single-harness turns accurately without fabricating counts.
  */
 function extractTurnTokenUsage(result: PromptTurnResult): TokenUsage | undefined {
-  const candidate = (result as { readonly usage?: unknown }).usage
-  if (candidate === null || typeof candidate !== 'object') return undefined
-  const rec = candidate as Record<string, unknown>
-  const inputTokens = rec['inputTokens']
-  const outputTokens = rec['outputTokens']
+  const candidate = result.usage as Record<string, unknown> | undefined
+  if (candidate === null || candidate === undefined || typeof candidate !== 'object') return undefined
+  const inputTokens = candidate['inputTokens']
+  const outputTokens = candidate['outputTokens']
   if (!isSafeNonNegativeInt(inputTokens) || !isSafeNonNegativeInt(outputTokens)) return undefined
 
-  const cacheReadTokens = rec['cacheReadTokens']
-  const cacheWriteTokens = rec['cacheWriteTokens']
-  const reasoningTokens = rec['reasoningTokens']
-  const rawTotalTokens = rec['totalTokens']
+  const rawCacheRead = candidate['cacheReadTokens'] ?? candidate['cachedReadTokens']
+  const rawCacheWrite = candidate['cacheWriteTokens'] ?? candidate['cachedWriteTokens']
+  const rawReasoning = candidate['reasoningTokens'] ?? candidate['thoughtTokens']
+  const rawTotalTokens = candidate['totalTokens']
 
-  if (cacheReadTokens !== undefined && !isSafeNonNegativeInt(cacheReadTokens)) return undefined
-  if (cacheWriteTokens !== undefined && !isSafeNonNegativeInt(cacheWriteTokens)) return undefined
-  if (reasoningTokens !== undefined && (!isSafeNonNegativeInt(reasoningTokens) || reasoningTokens > outputTokens)) {
-    return undefined
-  }
+  const cacheReadTokens = isSafeNonNegativeInt(rawCacheRead) ? rawCacheRead : undefined
+  const cacheWriteTokens = isSafeNonNegativeInt(rawCacheWrite) ? rawCacheWrite : undefined
+  const reasoningTokens =
+    isSafeNonNegativeInt(rawReasoning) && rawReasoning <= outputTokens ? rawReasoning : undefined
 
   const knownPrompt = inputTokens + (cacheReadTokens ?? 0) + (cacheWriteTokens ?? 0)
   if (!Number.isSafeInteger(knownPrompt)) return undefined
 
   let totalTokens: number
-  if (rawTotalTokens !== undefined) {
-    if (!isSafeNonNegativeInt(rawTotalTokens)) return undefined
+  if (isSafeNonNegativeInt(rawTotalTokens)) {
     const exactPrompt = rawTotalTokens - outputTokens
-    if (!isSafeNonNegativeInt(exactPrompt) || exactPrompt < knownPrompt) return undefined
-    if (cacheReadTokens !== undefined && cacheWriteTokens !== undefined && exactPrompt !== knownPrompt) {
-      return undefined
+    const bothCachePresent = cacheReadTokens !== undefined && cacheWriteTokens !== undefined
+    if (
+      isSafeNonNegativeInt(exactPrompt)
+      && exactPrompt >= knownPrompt
+      && (!bothCachePresent || exactPrompt === knownPrompt)
+    ) {
+      totalTokens = rawTotalTokens
+    } else {
+      const derived = knownPrompt + outputTokens
+      if (!Number.isSafeInteger(derived)) return undefined
+      totalTokens = derived
     }
-    totalTokens = rawTotalTokens
   } else {
     const derived = knownPrompt + outputTokens
     if (!Number.isSafeInteger(derived)) return undefined

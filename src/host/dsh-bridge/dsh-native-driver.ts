@@ -26,6 +26,7 @@ import type {
   OpenSessionRequest,
   ProbeOptions,
   PromptTurnResult,
+  TokenUsage as HarnessTokenUsage,
   ToolKind,
 } from '../../core/harness/types.ts'
 
@@ -79,6 +80,66 @@ function extractTextFromBlocks(blocks: readonly { readonly type: string; readonl
     }
   }
   return out
+}
+
+function toNonNegInt(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.trunc(value) : undefined
+}
+
+function normalizeDshUsage(raw: unknown): HarnessTokenUsage | undefined {
+  if (raw === null || typeof raw !== 'object') return undefined
+  const rec = raw as Record<string, unknown>
+  const inputTokens = toNonNegInt(rec['inputTokens'] ?? rec['uncachedInputTokens'])
+  const outputTokens = toNonNegInt(rec['outputTokens'])
+  const cachedReadTokens = toNonNegInt(rec['cacheReadTokens'] ?? rec['cachedReadTokens'])
+  const cachedWriteTokens = toNonNegInt(rec['cacheWriteTokens'] ?? rec['cachedWriteTokens'])
+  const thoughtTokens = toNonNegInt(rec['reasoningTokens'] ?? rec['thoughtTokens'])
+  const explicitTotal = toNonNegInt(rec['totalTokens'])
+
+  const hasAny =
+    inputTokens !== undefined
+    || outputTokens !== undefined
+    || cachedReadTokens !== undefined
+    || cachedWriteTokens !== undefined
+    || thoughtTokens !== undefined
+    || explicitTotal !== undefined
+  if (!hasAny) return undefined
+
+  const totalTokens =
+    explicitTotal
+    ?? ((inputTokens ?? 0) + (outputTokens ?? 0) + (cachedReadTokens ?? 0) + (cachedWriteTokens ?? 0))
+
+  return {
+    ...(inputTokens !== undefined ? { inputTokens } : {}),
+    ...(outputTokens !== undefined ? { outputTokens } : {}),
+    ...(thoughtTokens !== undefined ? { thoughtTokens } : {}),
+    ...(cachedReadTokens !== undefined ? { cachedReadTokens } : {}),
+    ...(cachedWriteTokens !== undefined ? { cachedWriteTokens } : {}),
+    totalTokens,
+  }
+}
+
+function sumHarnessUsage(
+  prev: HarnessTokenUsage | undefined,
+  delta: HarnessTokenUsage,
+): HarnessTokenUsage {
+  if (prev === undefined) return delta
+  const addOpt = (a?: number, b?: number): number | undefined =>
+    a === undefined && b === undefined ? undefined : (a ?? 0) + (b ?? 0)
+  const inputTokens = addOpt(prev.inputTokens, delta.inputTokens)
+  const outputTokens = addOpt(prev.outputTokens, delta.outputTokens)
+  const thoughtTokens = addOpt(prev.thoughtTokens, delta.thoughtTokens)
+  const cachedReadTokens = addOpt(prev.cachedReadTokens, delta.cachedReadTokens)
+  const cachedWriteTokens = addOpt(prev.cachedWriteTokens, delta.cachedWriteTokens)
+  const totalTokens = addOpt(prev.totalTokens, delta.totalTokens)
+  return {
+    ...(inputTokens !== undefined ? { inputTokens } : {}),
+    ...(outputTokens !== undefined ? { outputTokens } : {}),
+    ...(thoughtTokens !== undefined ? { thoughtTokens } : {}),
+    ...(cachedReadTokens !== undefined ? { cachedReadTokens } : {}),
+    ...(cachedWriteTokens !== undefined ? { cachedWriteTokens } : {}),
+    ...(totalTokens !== undefined ? { totalTokens } : {}),
+  }
 }
 
 function mapTurnEndReason(reason: unknown): PromptTurnResult['stopReason'] {
@@ -329,6 +390,7 @@ export class DshNativeDriver implements HarnessDriver {
     let turnStreamText = ''
     let lastTurnEndReason: PromptTurnResult['stopReason'] = 'end_turn'
     let lastAssistantText = ''
+    let turnUsage: HarnessTokenUsage | undefined
 
     const emit = (event: NormalizedAgentEvent): void => {
       request.onEvent?.(event)
@@ -355,12 +417,18 @@ export class DshNativeDriver implements HarnessDriver {
         if (event.type === 'turn/start') {
           turnStreamText = ''
           lastAssistantText = ''
+          turnUsage = undefined
           emit({ type: 'turn_start', turnId: String(event.data.turn), timestamp: nowIso() })
         } else if (event.type === 'assistant/message') {
           const text = extractTextFromBlocks(
             event.data.message.content as readonly { readonly type: string; readonly text?: string }[],
           )
           if (text.length > 0) lastAssistantText = text
+          const stepUsage = normalizeDshUsage(event.data.usage)
+          if (stepUsage !== undefined) {
+            turnUsage = sumHarnessUsage(turnUsage, stepUsage)
+            emit({ type: 'usage_update', usage: stepUsage, timestamp: nowIso() })
+          }
         } else if (event.type === 'tool/call') {
           let rawInput: unknown = event.data.arguments
           try {
@@ -398,6 +466,7 @@ export class DshNativeDriver implements HarnessDriver {
             type: 'turn_end',
             stopReason: lastTurnEndReason,
             ...(errDetail !== undefined ? { error: errDetail } : {}),
+            ...(turnUsage !== undefined ? { usage: turnUsage } : {}),
             timestamp: nowIso(),
           })
         }
@@ -437,6 +506,7 @@ export class DshNativeDriver implements HarnessDriver {
         turnStreamText = ''
         lastAssistantText = ''
         lastTurnEndReason = 'end_turn'
+        turnUsage = undefined
 
         const onAbort = (): void => {
           agent.cancel({ kind: 'user' }, { keepInbox: true })
@@ -453,12 +523,14 @@ export class DshNativeDriver implements HarnessDriver {
           return {
             stopReason: signal?.aborted ? 'cancelled' : lastTurnEndReason,
             text: finalText,
+            ...(turnUsage !== undefined ? { usage: turnUsage } : {}),
           }
         } catch (error) {
           return {
             stopReason: 'error',
             text: lastAssistantText || turnStreamText,
             error: error instanceof Error ? error.message : String(error),
+            ...(turnUsage !== undefined ? { usage: turnUsage } : {}),
           }
         } finally {
           signal?.removeEventListener('abort', onAbort)

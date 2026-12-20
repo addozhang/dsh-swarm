@@ -249,6 +249,18 @@ export interface PermissionRequest {
   readonly createdAt: string
 }
 
+/** Normalized token usage & context occupancy reported by a harness turn or session (tokens only; no currency/cost). */
+export interface TokenUsage {
+  readonly inputTokens?: number
+  readonly outputTokens?: number
+  readonly thoughtTokens?: number
+  readonly cachedReadTokens?: number
+  readonly cachedWriteTokens?: number
+  readonly totalTokens?: number
+  readonly contextUsed?: number
+  readonly contextSize?: number
+}
+
 /** Unified event stream normalized from ACP `session/update`, Pi JSONL, and DSH native events. */
 export type NormalizedAgentEvent =
   | { readonly type: 'thought_chunk'; readonly text: string; readonly timestamp: string }
@@ -281,8 +293,9 @@ export type NormalizedAgentEvent =
   | { readonly type: 'config_options_updated'; readonly configOptions: readonly ConfigOption[]; readonly timestamp: string }
   | { readonly type: 'permission_requested'; readonly request: PermissionRequest; readonly timestamp: string }
   | { readonly type: 'permission_resolved'; readonly requestId: string; readonly decision: PermissionDecision; readonly timestamp: string }
+  | { readonly type: 'usage_update'; readonly usage: TokenUsage; readonly timestamp: string | number }
   | { readonly type: 'turn_start'; readonly turnId?: string; readonly timestamp: string }
-  | { readonly type: 'turn_end'; readonly stopReason: string; readonly error?: string; readonly timestamp: string }
+  | { readonly type: 'turn_end'; readonly stopReason: string; readonly error?: string; readonly usage?: TokenUsage; readonly timestamp: string }
   | { readonly type: 'error'; readonly message: string; readonly timestamp: string }
 
 /** MCP server attachment descriptor passed into ACP `session/new` or Pi extension. */
@@ -337,6 +350,7 @@ export interface PromptTurnResult {
   readonly stopReason: 'end_turn' | 'max_tokens' | 'refusal' | 'cancelled' | 'error' | (string & {})
   readonly text: string
   readonly error?: string
+  readonly usage?: TokenUsage
 }
 
 /** Live stateful multi-turn session handle owned by a `HarnessDriver`. */
@@ -509,6 +523,7 @@ export interface SwarmWorkerSnapshot {
   readonly startedAt: number
   readonly updatedAt: number
   readonly turnCount: number
+  readonly usage?: TokenUsage
   readonly error?: string
   readonly pendingPermissionCount: number
 }
@@ -526,6 +541,7 @@ export interface SwarmSnapshot {
   readonly workers: readonly SwarmWorkerSnapshot[]
   readonly pendingPermissions: readonly PermissionRequest[]
   readonly boardHead: number
+  readonly usage?: TokenUsage
   readonly createdAt: number
   readonly updatedAt: number
 }
@@ -562,6 +578,7 @@ export interface SwarmOverviewEntry {
   readonly swarm: SwarmSnapshot
   readonly messageCount: number
   readonly doneCount: number
+  readonly totalTokens: number
   readonly edges: readonly SwarmInteractionEdge[]
 }
 
@@ -576,7 +593,9 @@ export interface SwarmOverviewTotals {
   readonly pendingPermissions: number
   readonly totalMessages: number
   readonly totalDone: number
+  readonly totalTokens: number
   readonly workersByHarness: Readonly<Record<string, number>>
+  readonly tokensByHarness: Readonly<Record<string, number>>
 }
 
 /** Response payload for the `swarm.overview` Control Tower RPC. */

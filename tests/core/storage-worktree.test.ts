@@ -462,7 +462,16 @@ describe('DshNativeDriver', () => {
       for (const listener of sessionListeners) {
         listener(fakeSession, {
           type: 'assistant/message',
-          data: { message: { content: [{ type: 'text', text: 'hello from dsh' }] } },
+          data: {
+            message: { content: [{ type: 'text', text: 'hello from dsh' }] },
+            usage: {
+              inputTokens: 250,
+              outputTokens: 60,
+              cacheReadTokens: 100,
+              reasoningTokens: 20,
+              totalTokens: 410,
+            },
+          },
         })
         listener(fakeSession, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
       }
@@ -541,7 +550,15 @@ describe('DshNativeDriver', () => {
     const turn = await handle.prompt('ping')
     expect(turn.stopReason).toBe('end_turn')
     expect(turn.text).toBe('hello from dsh')
+    expect(turn.usage).toEqual({
+      inputTokens: 250,
+      outputTokens: 60,
+      cachedReadTokens: 100,
+      thoughtTokens: 20,
+      totalTokens: 410,
+    })
     expect(events.some((e) => e.type === 'message_chunk' && e.text === 'hello from dsh')).toBe(true)
+    expect(events.some((e) => e.type === 'usage_update' && e.usage.totalTokens === 410)).toBe(true)
 
     await handle.steer('nudge', 'steer')
     expect(steer).toHaveBeenCalledTimes(1)

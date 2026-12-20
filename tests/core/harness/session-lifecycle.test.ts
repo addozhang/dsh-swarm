@@ -167,6 +167,48 @@ function createConfigurableAcpFactory(opts: {
           return { stopReason: 'cancelled' }
         }
 
+        if (text === 'USAGE_BOTH') {
+          await client.notify('session/update', {
+            sessionId: params.sessionId,
+            update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'reviewed' } },
+          })
+          await client.notify('session/update', {
+            sessionId: params.sessionId,
+            update: {
+              sessionUpdate: 'usage_update',
+              used: 18500,
+              size: 200000,
+              cost: { amount: 0.42, currency: 'USD' },
+            },
+          })
+          return {
+            stopReason: 'end_turn',
+            usage: {
+              inputTokens: 12000,
+              outputTokens: 1500,
+              thoughtTokens: 400,
+              cachedReadTokens: 4600,
+              totalTokens: 18500,
+            },
+          }
+        }
+
+        if (text === 'USAGE_CONTEXT_ONLY') {
+          await client.notify('session/update', {
+            sessionId: params.sessionId,
+            update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'dsh-acp' } },
+          })
+          await client.notify('session/update', {
+            sessionId: params.sessionId,
+            update: {
+              sessionUpdate: 'usage_update',
+              used: 9200,
+              size: 128000,
+            },
+          })
+          return { stopReason: 'end_turn' }
+        }
+
         if (text === 'PERM_CHECK') {
           const readPerm = await client.request('session/request_permission', {
             sessionId: params.sessionId,
@@ -431,6 +473,59 @@ describe('M2 ACP session lifecycle', () => {
     expect(result.error).not.toContain(bearerSecret)
     expect(result.error).not.toContain(secretEnvVal)
   })
+
+  it('extracts ACP usage_update + PromptResponse.usage (ignoring cost) and supports usage_update-only fallback', async () => {
+    const mock = createConfigurableAcpFactory({ effortConfigId: 'effort' })
+    driver = new AcpDriver({ transportFactory: mock.factory })
+    const config = createDefaultHarnessConfig(
+      BUILTIN_HARNESS_PRESETS.find((p) => p.id === 'omp')!,
+      { enabled: true },
+    )
+
+    const events: NormalizedAgentEvent[] = []
+    const handle = await driver.openSession({
+      config,
+      cwd: '/tmp',
+      onEvent: (ev) => events.push(ev),
+    })
+
+    // Case 1: Both usage_update (with cost) and PromptResponse.usage
+    const both = await handle.prompt('USAGE_BOTH')
+    expect(both).toEqual({
+      stopReason: 'end_turn',
+      text: 'reviewed',
+      usage: {
+        inputTokens: 12000,
+        outputTokens: 1500,
+        thoughtTokens: 400,
+        cachedReadTokens: 4600,
+        totalTokens: 18500,
+        contextUsed: 18500,
+        contextSize: 200000,
+      },
+    })
+    expect('cost' in (both.usage ?? {})).toBe(false)
+    const usageUpdates = events.filter((e) => e.type === 'usage_update')
+    expect(usageUpdates).toHaveLength(1)
+    expect(usageUpdates[0]?.usage).toEqual({ contextUsed: 18500, contextSize: 200000 })
+    const turnEnds = events.filter((e) => e.type === 'turn_end')
+    expect(turnEnds[0]?.usage).toEqual(both.usage)
+
+    // Case 2: usage_update only (e.g. dsh --profile acp) — never fabricates zero token counts
+    const ctxOnly = await handle.prompt('USAGE_CONTEXT_ONLY')
+    expect(ctxOnly).toEqual({
+      stopReason: 'end_turn',
+      text: 'dsh-acp',
+      usage: {
+        contextUsed: 9200,
+        contextSize: 128000,
+      },
+    })
+    expect(ctxOnly.usage?.totalTokens).toBeUndefined()
+    expect(ctxOnly.usage?.inputTokens).toBeUndefined()
+
+    await handle.close()
+  })
 })
 
 describe('M2 Pi RPC session lifecycle', () => {
@@ -663,6 +758,106 @@ describe('M2 Pi RPC session lifecycle', () => {
     expect(result.error).not.toContain(fakeToken)
     expect(result.error).not.toContain(bearerSecret)
     expect(result.error).not.toContain(secretEnvVal)
+  })
+
+  it('accumulates Pi RPC multi-step message_end usage without double-counting paired turn_end and ignores cost', async () => {
+    const listeners = new Set<(record: Record<string, unknown>) => void>()
+    const emit = (record: Record<string, unknown>) => {
+      for (const l of listeners) l(record)
+    }
+
+    const fakeProc: PiRpcProcessLike = {
+      closed: false,
+      getStderr: () => '',
+      onEvent: (listener) => {
+        listeners.add(listener)
+        return () => listeners.delete(listener)
+      },
+      sendCommand: async (payload) => {
+        const type = String(payload.type)
+        if (type === 'get_state') {
+          return { type: 'response', command: type, success: true, data: { sessionId: 'pi-usage-1' } }
+        }
+        if (type === 'get_available_models') {
+          return { type: 'response', command: type, success: true, data: { models: [] } }
+        }
+        if (type === 'prompt') {
+          setTimeout(() => {
+            // User message_end (must be ignored)
+            emit({ type: 'message_end', message: { role: 'user', content: 'hi' } })
+            // Step 1: assistant tool-call step (both message_end and turn_end carry same usage -> count once!)
+            const step1Usage = {
+              input: 1000,
+              output: 200,
+              cacheRead: 300,
+              cacheWrite: 50,
+              totalTokens: 1550,
+              cost: { input: 0.01, output: 0.02, total: 0.03 },
+            }
+            emit({ type: 'message_start' })
+            emit({ type: 'message_end', message: { role: 'assistant', usage: step1Usage } })
+            emit({ type: 'turn_end', message: { role: 'assistant', usage: step1Usage }, toolResults: [] })
+
+            // Step 2: final assistant answer step
+            const step2Usage = {
+              input: 2000,
+              output: 400,
+              cacheRead: 500,
+              cacheWrite: 0,
+              totalTokens: 2900,
+              cost: { total: 0.05 },
+            }
+            emit({ type: 'message_start' })
+            emit({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'done!' } })
+            emit({ type: 'message_end', message: { role: 'assistant', usage: step2Usage } })
+            emit({ type: 'turn_end', message: { role: 'assistant', usage: step2Usage }, toolResults: [] })
+
+            emit({ type: 'agent_end' })
+            emit({ type: 'agent_settled' })
+          }, 10)
+          return { type: 'response', command: type, success: true, data: { disposition: 'started' } }
+        }
+        return { type: 'response', command: type, success: true, data: {} }
+      },
+      shutdown: async () => {},
+    }
+
+    driver = new PiRpcDriver({ processFactory: () => fakeProc })
+    const config = createDefaultHarnessConfig(
+      BUILTIN_HARNESS_PRESETS.find((p) => p.id === 'pi')!,
+      { enabled: true },
+    )
+
+    const events: NormalizedAgentEvent[] = []
+    const handle = await driver.openSession({
+      config,
+      cwd: '/tmp',
+      onEvent: (ev) => events.push(ev),
+    })
+
+    const result = await handle.prompt('multi-step review')
+    expect(result).toEqual({
+      stopReason: 'end_turn',
+      text: 'done!',
+      usage: {
+        inputTokens: 3000,
+        outputTokens: 600,
+        cachedReadTokens: 800,
+        cachedWriteTokens: 50,
+        totalTokens: 4450,
+      },
+    })
+    expect('cost' in (result.usage ?? {})).toBe(false)
+
+    const usageUpdates = events.filter((e) => e.type === 'usage_update')
+    expect(usageUpdates).toHaveLength(2)
+    expect(usageUpdates[0]?.usage.totalTokens).toBe(1550)
+    expect(usageUpdates[1]?.usage.totalTokens).toBe(4450)
+
+    const turnEnd = events.find((e) => e.type === 'turn_end')
+    expect(turnEnd?.usage).toEqual(result.usage)
+
+    await handle.close()
   })
 })
 

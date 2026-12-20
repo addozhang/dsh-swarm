@@ -22,6 +22,7 @@ import type {
   OpenSessionRequest,
   ProbeOptions,
   PromptTurnResult,
+  TokenUsage,
 } from './types.ts'
 
 const PI_RPC_CAPABILITIES: HarnessCapabilities = {
@@ -248,6 +249,83 @@ export class PiRpcProcess {
     for (const listener of this.#eventListeners) {
       listener(record)
     }
+  }
+}
+
+function parsePiNonNegative(raw: unknown): number | undefined {
+  return typeof raw === 'number' && Number.isFinite(raw) && raw >= 0 ? raw : undefined
+}
+
+/** Extracts normalized `TokenUsage` (tokens only; ignores `cost`) from a Pi `message_end` / `turn_end` record. */
+export function extractPiMessageUsage(record: Record<string, unknown>): TokenUsage | undefined {
+  let rawUsage: unknown
+  if (record.message && typeof record.message === 'object') {
+    const msg = record.message as Record<string, unknown>
+    if (msg.role !== undefined && msg.role !== 'assistant') {
+      return undefined
+    }
+    rawUsage = msg.usage
+  } else {
+    rawUsage = record.usage
+  }
+
+  if (!rawUsage || typeof rawUsage !== 'object') return undefined
+  const u = rawUsage as Record<string, unknown>
+  const inputTokens = parsePiNonNegative(u.input ?? u.inputTokens)
+  const outputTokens = parsePiNonNegative(u.output ?? u.outputTokens)
+  const thoughtTokens = parsePiNonNegative(u.thought ?? u.thoughtTokens ?? u.reasoning)
+  const cachedReadTokens = parsePiNonNegative(u.cacheRead ?? u.cachedReadTokens)
+  const cachedWriteTokens = parsePiNonNegative(u.cacheWrite ?? u.cachedWriteTokens)
+  const explicitTotal = parsePiNonNegative(u.totalTokens ?? u.total)
+
+  const hasComponent =
+    inputTokens !== undefined ||
+    outputTokens !== undefined ||
+    thoughtTokens !== undefined ||
+    cachedReadTokens !== undefined ||
+    cachedWriteTokens !== undefined
+
+  if (!hasComponent && explicitTotal === undefined) {
+    return undefined
+  }
+
+  const totalTokens =
+    explicitTotal ??
+    (inputTokens ?? 0) +
+      (outputTokens ?? 0) +
+      (thoughtTokens ?? 0) +
+      (cachedReadTokens ?? 0) +
+      (cachedWriteTokens ?? 0)
+
+  return {
+    ...(inputTokens !== undefined ? { inputTokens } : {}),
+    ...(outputTokens !== undefined ? { outputTokens } : {}),
+    ...(thoughtTokens !== undefined && thoughtTokens > 0 ? { thoughtTokens } : {}),
+    ...(cachedReadTokens !== undefined && cachedReadTokens > 0 ? { cachedReadTokens } : {}),
+    ...(cachedWriteTokens !== undefined && cachedWriteTokens > 0 ? { cachedWriteTokens } : {}),
+    totalTokens,
+  }
+}
+
+function accumulatePiTurnUsage(prev: TokenUsage | undefined, step: TokenUsage): TokenUsage {
+  if (!prev) return step
+  const sumOpt = (a: number | undefined, b: number | undefined): number | undefined => {
+    if (a === undefined && b === undefined) return undefined
+    return (a ?? 0) + (b ?? 0)
+  }
+  const inputTokens = sumOpt(prev.inputTokens, step.inputTokens)
+  const outputTokens = sumOpt(prev.outputTokens, step.outputTokens)
+  const thoughtTokens = sumOpt(prev.thoughtTokens, step.thoughtTokens)
+  const cachedReadTokens = sumOpt(prev.cachedReadTokens, step.cachedReadTokens)
+  const cachedWriteTokens = sumOpt(prev.cachedWriteTokens, step.cachedWriteTokens)
+  const totalTokens = sumOpt(prev.totalTokens, step.totalTokens)
+  return {
+    ...(inputTokens !== undefined ? { inputTokens } : {}),
+    ...(outputTokens !== undefined ? { outputTokens } : {}),
+    ...(thoughtTokens !== undefined ? { thoughtTokens } : {}),
+    ...(cachedReadTokens !== undefined ? { cachedReadTokens } : {}),
+    ...(cachedWriteTokens !== undefined ? { cachedWriteTokens } : {}),
+    ...(totalTokens !== undefined ? { totalTokens } : {}),
   }
 }
 
@@ -647,6 +725,8 @@ export class PiRpcDriver implements HarnessDriver {
         }
         isStreaming = true
         const chunks: string[] = []
+        let turnUsage: TokenUsage | undefined
+        let countedMessageEndForStep = false
         request.onEvent?.({ type: 'turn_start', timestamp: new Date().toISOString() })
 
         return new Promise<PromptTurnResult>((resolve, reject) => {
@@ -665,13 +745,16 @@ export class PiRpcDriver implements HarnessDriver {
             unsubscribe()
             unsubscribeExit()
             signal?.removeEventListener('abort', onAbort)
+            const finalUsage = result.usage ?? turnUsage
+            const finalResult: PromptTurnResult = finalUsage ? { ...result, usage: finalUsage } : result
             request.onEvent?.({
               type: 'turn_end',
-              stopReason: result.stopReason,
-              error: result.error,
+              stopReason: finalResult.stopReason,
+              error: finalResult.error,
+              ...(finalUsage ? { usage: finalUsage } : {}),
               timestamp: new Date().toISOString(),
             })
-            resolve(result)
+            resolve(finalResult)
           }
 
           settleInFlightPrompt = finish
@@ -697,6 +780,34 @@ export class PiRpcDriver implements HarnessDriver {
                 chunks.push(normalized.text)
               }
               request.onEvent?.(normalized)
+            }
+
+            if (record.type === 'message_start') {
+              countedMessageEndForStep = false
+            } else if (record.type === 'message_end') {
+              const stepUsage = extractPiMessageUsage(record)
+              if (stepUsage) {
+                countedMessageEndForStep = true
+                turnUsage = accumulatePiTurnUsage(turnUsage, stepUsage)
+                request.onEvent?.({
+                  type: 'usage_update',
+                  usage: turnUsage,
+                  timestamp: new Date().toISOString(),
+                })
+              }
+            } else if (record.type === 'turn_end') {
+              if (!countedMessageEndForStep) {
+                const stepUsage = extractPiMessageUsage(record)
+                if (stepUsage) {
+                  turnUsage = accumulatePiTurnUsage(turnUsage, stepUsage)
+                  request.onEvent?.({
+                    type: 'usage_update',
+                    usage: turnUsage,
+                    timestamp: new Date().toISOString(),
+                  })
+                }
+              }
+              countedMessageEndForStep = false
             }
 
             if (record.type === 'agent_settled') {

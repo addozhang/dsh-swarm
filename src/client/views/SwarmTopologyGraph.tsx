@@ -19,7 +19,13 @@ import type {
 } from '../../core/harness/types.ts'
 import { Button, StateDot, Tag } from '../dsh-bridge/atoms.tsx'
 import { useI18n } from '../i18n/context.tsx'
-import { formatModelDisplayLabel } from './format.ts'
+import {
+  formatModelDisplayLabel,
+  formatTokenCount,
+  formatTokenUsageSummary,
+  formatTokenUsageTooltip,
+  resolveEffectiveTotalTokens,
+} from './format.ts'
 import { shortHarnessLabel } from './HarnessComposerSeat.tsx'
 import { workerStateToDot, workerStateTone } from './SwarmDashboardView.tsx'
 
@@ -132,7 +138,7 @@ function layoutClusters(entries: readonly SwarmOverviewEntry[]): {
   const baseRadiusY = cols === 1 ? 124 : 112
   const radiusX = maxWorkers > 4 ? Math.max(baseRadiusX, Math.round(maxWorkers * 36)) : baseRadiusX
   const radiusY = maxWorkers > 4 ? Math.max(baseRadiusY, Math.round(maxWorkers * 26)) : baseRadiusY
-  const cellW = Math.max(cols === 1 ? 760 : 480, radiusX * 2 + 180)
+  const cellW = Math.max(cols === 1 ? 760 : 480, radiusX * 2 + 200)
   const cellH = Math.max(cols === 1 ? 380 : 350, radiusY * 2 + 104)
   const width = cols * cellW
   const height = rows * cellH
@@ -410,6 +416,17 @@ export function SwarmTopologyGraph({
                         worker.harnessId,
                       )
                       const dotFill = workerDotColor(worker.state)
+                      const workerTok = resolveEffectiveTotalTokens(worker.usage)
+                      const workerTokLabel =
+                        workerTok !== undefined
+                          ? formatTokenCount(workerTok)
+                          : typeof worker.usage?.contextUsed === 'number' && worker.usage.contextUsed > 0
+                            ? `ctx ${formatTokenCount(worker.usage.contextUsed)}`
+                            : null
+                      const workerSubLabel =
+                        workerTokLabel !== null
+                          ? `${wHarness} · ${worker.turnCount}t · ${workerTokLabel}`
+                          : `${wHarness} · ${worker.turnCount}t`
 
                       return (
                         <g
@@ -442,19 +459,19 @@ export function SwarmTopologyGraph({
                           }}
                         >
                           <rect
-                            x={-68}
+                            x={-78}
                             y={-26}
-                            width={136}
+                            width={156}
                             height={52}
                             rx={11}
                             className="dsh-swarm-topo__worker-rect"
                           />
-                          <circle cx={-54} cy={-7} r={4.5} fill={dotFill} />
-                          <text x={-44} y={-3} className="dsh-swarm-topo__node-title">
-                            @{truncateText(worker.name, 14)}
+                          <circle cx={-64} cy={-7} r={4.5} fill={dotFill} />
+                          <text x={-54} y={-3} className="dsh-swarm-topo__node-title">
+                            @{truncateText(worker.name, 15)}
                           </text>
-                          <text x={-54} y={14} className="dsh-swarm-topo__node-sub">
-                            {wHarness} · {worker.turnCount}t
+                          <text x={-64} y={14} className="dsh-swarm-topo__node-sub">
+                            {truncateText(workerSubLabel, 24)}
                           </text>
                         </g>
                       )
@@ -466,108 +483,160 @@ export function SwarmTopologyGraph({
           </div>
 
           {/* Selected Node Inspector */}
-          {selectedEntry !== undefined && (
-            <aside className="dsh-swarm-topo__inspector" data-swarm-topo-inspector="">
-              {selectedWorker !== undefined ? (
-                <>
-                  <div className="dsh-swarm-topo__inspector-head">
-                    <Tag tone="info">{t('tower.topology.inspector.worker')}</Tag>
-                    <Tag tone={workerStateTone(selectedWorker.state)}>
-                      {t(`worker.state.${selectedWorker.state}`)}
-                    </Tag>
-                  </div>
-                  <div className="dsh-swarm-worker-card__id">
-                    <StateDot state={workerStateToDot(selectedWorker.state)} size={8} />
-                    <strong>@{selectedWorker.name}</strong>
-                  </div>
-                  <div className="dsh-swarm-worker-card__tags">
-                    <Tag tone="info">
-                      {shortHarnessLabel(
-                        harnessById.get(selectedWorker.harnessId),
-                        selectedWorker.harnessId,
-                      )}
-                    </Tag>
-                    <Tag tone="neutral">{selectedWorker.role}</Tag>
-                    {selectedWorker.model !== undefined && (
-                      <Tag tone="quiet">{formatModelDisplayLabel(selectedWorker.model)}</Tag>
-                    )}
-                    <Tag tone="quiet">
-                      {t('tower.topology.inspector.turns', { count: selectedWorker.turnCount })}
-                    </Tag>
-                  </div>
-                  <p className="dsh-swarm-topo__inspector-goal">
-                    <strong>{selectedEntry.swarm.title}</strong>
-                    {selectedEntry.swarm.goal !== '' ? ` — ${selectedEntry.swarm.goal}` : ''}
-                  </p>
-                </>
-              ) : (
-                <>
-                  <div className="dsh-swarm-topo__inspector-head">
-                    <Tag tone="info">{t('tower.topology.inspector.coord')}</Tag>
-                    <Tag
-                      tone={
-                        selectedEntry.swarm.status === 'running'
-                          ? 'info'
-                          : selectedEntry.swarm.status === 'completed'
-                            ? 'success'
-                            : selectedEntry.swarm.status === 'failed'
-                              ? 'danger'
-                              : 'neutral'
-                      }
-                    >
-                      {t(`swarm.status.${selectedEntry.swarm.status}`)}
-                    </Tag>
-                  </div>
-                  <strong>{selectedEntry.swarm.title}</strong>
-                  {selectedEntry.swarm.goal.trim() !== '' && (
-                    <p className="dsh-swarm-topo__inspector-goal">{selectedEntry.swarm.goal}</p>
-                  )}
-                  <div className="dsh-swarm-worker-card__tags">
-                    <Tag tone="info">
-                      {t('dock.lead', {
-                        name: shortHarnessLabel(
-                          harnessById.get(selectedEntry.swarm.coordinatorHarnessId),
-                          selectedEntry.swarm.coordinatorHarnessId,
-                        ),
-                      })}
-                    </Tag>
-                    <Tag tone="neutral">
-                      {t('tower.topology.inspector.interactions', {
-                        count: selectedEntry.messageCount,
-                        done: selectedEntry.doneCount,
-                      })}
-                    </Tag>
-                  </div>
-                </>
-              )}
+          {selectedEntry !== undefined && (() => {
+            const selectedWorkerTokenSummary =
+              selectedWorker !== undefined
+                ? formatTokenUsageSummary(selectedWorker.usage, t)
+                : null
+            const selectedWorkerTokenTooltip =
+              selectedWorker !== undefined
+                ? formatTokenUsageTooltip(selectedWorker.usage, t)
+                : undefined
+            const coordTotalTokens =
+              selectedEntry.totalTokens > 0
+                ? selectedEntry.totalTokens
+                : resolveEffectiveTotalTokens(selectedEntry.swarm.usage)
+            const coordTokenTooltip = formatTokenUsageTooltip(selectedEntry.swarm.usage, t)
 
-              <div className="dsh-swarm-topo__inspector-actions">
-                {onOpenSession !== undefined && (
-                  <Button
-                    variant="primary"
-                    size="sm"
-                    className="dsh-swarm-nowrap-btn"
-                    onClick={() => {
-                      onOpenSession(selectedEntry.swarm.sessionId)
-                    }}
-                  >
-                    {t('common.openSession')}
-                  </Button>
+            return (
+              <aside className="dsh-swarm-topo__inspector" data-swarm-topo-inspector="">
+                {selectedWorker !== undefined ? (
+                  <>
+                    <div className="dsh-swarm-topo__inspector-head">
+                      <Tag tone="info">{t('tower.topology.inspector.worker')}</Tag>
+                      <Tag tone={workerStateTone(selectedWorker.state)}>
+                        {t(`worker.state.${selectedWorker.state}`)}
+                      </Tag>
+                    </div>
+                    <div className="dsh-swarm-worker-card__id">
+                      <StateDot state={workerStateToDot(selectedWorker.state)} size={8} />
+                      <strong>@{selectedWorker.name}</strong>
+                    </div>
+                    <div className="dsh-swarm-worker-card__tags">
+                      <Tag tone="info">
+                        {shortHarnessLabel(
+                          harnessById.get(selectedWorker.harnessId),
+                          selectedWorker.harnessId,
+                        )}
+                      </Tag>
+                      <Tag tone="neutral">{selectedWorker.role}</Tag>
+                      {selectedWorker.model !== undefined && (
+                        <Tag tone="quiet">{formatModelDisplayLabel(selectedWorker.model)}</Tag>
+                      )}
+                      <Tag tone="quiet">
+                        {t('tower.topology.inspector.turns', { count: selectedWorker.turnCount })}
+                      </Tag>
+                      {selectedWorkerTokenSummary !== null && (
+                        <span
+                          className="dsh-swarm-token-badge"
+                          data-swarm-topo-worker-tokens=""
+                          title={selectedWorkerTokenTooltip}
+                        >
+                          <Tag tone="quiet">{selectedWorkerTokenSummary}</Tag>
+                        </span>
+                      )}
+                    </div>
+                    {selectedWorkerTokenTooltip !== undefined && (
+                      <div
+                        className="dsh-swarm-topo__inspector-usage"
+                        data-swarm-topo-usage-breakdown=""
+                      >
+                        {selectedWorkerTokenTooltip}
+                      </div>
+                    )}
+                    <p className="dsh-swarm-topo__inspector-goal">
+                      <strong>{selectedEntry.swarm.title}</strong>
+                      {selectedEntry.swarm.goal !== '' ? ` — ${selectedEntry.swarm.goal}` : ''}
+                    </p>
+                  </>
+                ) : (
+                  <>
+                    <div className="dsh-swarm-topo__inspector-head">
+                      <Tag tone="info">{t('tower.topology.inspector.coord')}</Tag>
+                      <Tag
+                        tone={
+                          selectedEntry.swarm.status === 'running'
+                            ? 'info'
+                            : selectedEntry.swarm.status === 'completed'
+                              ? 'success'
+                              : selectedEntry.swarm.status === 'failed'
+                                ? 'danger'
+                                : 'neutral'
+                        }
+                      >
+                        {t(`swarm.status.${selectedEntry.swarm.status}`)}
+                      </Tag>
+                    </div>
+                    <strong>{selectedEntry.swarm.title}</strong>
+                    {selectedEntry.swarm.goal.trim() !== '' && (
+                      <p className="dsh-swarm-topo__inspector-goal">{selectedEntry.swarm.goal}</p>
+                    )}
+                    <div className="dsh-swarm-worker-card__tags">
+                      <Tag tone="info">
+                        {t('dock.lead', {
+                          name: shortHarnessLabel(
+                            harnessById.get(selectedEntry.swarm.coordinatorHarnessId),
+                            selectedEntry.swarm.coordinatorHarnessId,
+                          ),
+                        })}
+                      </Tag>
+                      <Tag tone="neutral">
+                        {t('tower.topology.inspector.interactions', {
+                          count: selectedEntry.messageCount,
+                          done: selectedEntry.doneCount,
+                        })}
+                      </Tag>
+                      {coordTotalTokens !== undefined && coordTotalTokens > 0 && (
+                        <span
+                          className="dsh-swarm-token-badge"
+                          data-swarm-topo-coord-tokens=""
+                          title={coordTokenTooltip}
+                        >
+                          <Tag tone="quiet">
+                            {t('tokens.workersPill', { count: formatTokenCount(coordTotalTokens) })}
+                          </Tag>
+                        </span>
+                      )}
+                    </div>
+                    {coordTokenTooltip !== undefined && (
+                      <div
+                        className="dsh-swarm-topo__inspector-usage"
+                        data-swarm-topo-usage-breakdown=""
+                      >
+                        {t('tower.topology.inspector.workerTokens', { summary: coordTokenTooltip })}
+                      </div>
+                    )}
+                  </>
                 )}
-                {onStopSwarm !== undefined && selectedEntry.swarm.status === 'running' && (
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    onClick={() => {
-                      onStopSwarm(selectedEntry.swarm.id)
-                    }}
-                  >
-                    {t('common.stop')}
-                  </Button>
-                )}
-              </div>
-            </aside>
-          )}
+
+                <div className="dsh-swarm-topo__inspector-actions">
+                  {onOpenSession !== undefined && (
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      className="dsh-swarm-nowrap-btn"
+                      onClick={() => {
+                        onOpenSession(selectedEntry.swarm.sessionId)
+                      }}
+                    >
+                      {t('common.openSession')}
+                    </Button>
+                  )}
+                  {onStopSwarm !== undefined && selectedEntry.swarm.status === 'running' && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => {
+                        onStopSwarm(selectedEntry.swarm.id)
+                      }}
+                    >
+                      {t('common.stop')}
+                    </Button>
+                  )}
+                </div>
+              </aside>
+            )
+          })()}
         </div>
       )}
     </section>

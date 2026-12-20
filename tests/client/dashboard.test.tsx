@@ -23,6 +23,11 @@ import { SwarmComposerDock } from '../../src/client/views/SwarmComposerDock.tsx'
 import { SwarmDashboardView } from '../../src/client/views/SwarmDashboardView.tsx'
 import { SwarmTopologyGraph } from '../../src/client/views/SwarmTopologyGraph.tsx'
 import { WorkerDrilldownTab } from '../../src/client/views/WorkerDrilldownTab.tsx'
+import {
+  formatTokenCount,
+  formatTokenUsageSummary,
+  formatTokenUsageTooltip,
+} from '../../src/client/views/format.ts'
 
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
@@ -165,6 +170,7 @@ function createFakeSwarmRpc(initial?: {
       case 'swarm.overview': {
         const list = [...swarms.values()]
         const workersByHarness: Record<string, number> = {}
+        const tokensByHarness: Record<string, number> = {}
         let activeSwarms = 0
         let completedSwarms = 0
         let totalWorkers = 0
@@ -173,6 +179,7 @@ function createFakeSwarmRpc(initial?: {
         let pendingPermissions = 0
         let totalMessages = 0
         let totalDone = 0
+        let totalTokens = 0
         const entries = list.map((s) => {
           if (s.status === 'running') activeSwarms += 1
           if (s.status === 'completed') completedSwarms += 1
@@ -182,12 +189,23 @@ function createFakeSwarmRpc(initial?: {
           const doneCount = msgs.filter((m) => m.isDone).length
           totalMessages += msgCount
           totalDone += doneCount
+          let workerTokSum = 0
           for (const w of s.workers) {
             totalWorkers += 1
             if (w.state === 'working' || w.state === 'spawning') workingWorkers += 1
             if (w.state === 'waiting') waitingWorkers += 1
             workersByHarness[w.harnessId] = (workersByHarness[w.harnessId] ?? 0) + 1
+            const wTok = typeof w.usage?.totalTokens === 'number' && w.usage.totalTokens > 0 ? w.usage.totalTokens : 0
+            if (wTok > 0) {
+              workerTokSum += wTok
+              tokensByHarness[w.harnessId] = (tokensByHarness[w.harnessId] ?? 0) + wTok
+            }
           }
+          const entryTokens =
+            typeof s.usage?.totalTokens === 'number' && s.usage.totalTokens > 0
+              ? s.usage.totalTokens
+              : workerTokSum
+          totalTokens += entryTokens
           const edges = [
             ...s.workers.map((w) => ({
               id: `coord->${w.name}`,
@@ -212,7 +230,7 @@ function createFakeSwarmRpc(initial?: {
                 ]
               : []),
           ]
-          return { swarm: s, messageCount: msgCount, doneCount, edges }
+          return { swarm: s, messageCount: msgCount, doneCount, totalTokens: entryTokens, edges }
         })
         return {
           totals: {
@@ -225,7 +243,9 @@ function createFakeSwarmRpc(initial?: {
             pendingPermissions,
             totalMessages,
             totalDone,
+            totalTokens,
             workersByHarness,
+            tokensByHarness,
           },
           entries,
         }
@@ -863,7 +883,7 @@ describe('WorkerDrilldownTab, GlobalSwarmsPanel & Live SwarmComposerDock', () =>
     await act(async () => {
       activeRoot?.render(
         <SwarmTopologyGraph
-          entries={[{ swarm: bigSwarm, messageCount: 12, doneCount: 2, edges }]}
+          entries={[{ swarm: bigSwarm, messageCount: 12, doneCount: 2, totalTokens: 0, edges }]}
           harnesses={[makeHarness('dsh-native', 'DSH', 'dsh-native'), makeHarness('opencode', 'OpenCode', 'acp-stdio')]}
         />,
       )
@@ -878,6 +898,181 @@ describe('WorkerDrilldownTab, GlobalSwarmsPanel & Live SwarmComposerDock', () =>
     const coordEdges = activeContainer.querySelectorAll('[data-swarm-topo-edge="coordinator-worker"]')
     expect(coordEdges.length).toBe(8)
     expect(coordEdges[0]?.textContent).toBe('5')
+
+    store.dispose()
+  })
+
+  it('displays per-worker, aggregate Swarm, Drilldown, and Control Tower token usage without currency/cost', async () => {
+    // 1. Formatting helpers
+    expect(formatTokenCount(842)).toBe('842')
+    expect(formatTokenCount(12_400)).toBe('12.4K')
+    expect(formatTokenCount(1_200_000)).toBe('1.2M')
+    expect(formatTokenCount(18_000)).toBe('18K')
+    expect(formatTokenUsageSummary(undefined)).toBeNull()
+    expect(formatTokenUsageSummary({})).toBeNull()
+    expect(formatTokenUsageSummary({ totalTokens: 14_200 })).toBe('14.2K tok')
+    expect(formatTokenUsageSummary({ contextUsed: 18_000, contextSize: 200_000 })).toBe('ctx 18K/200K')
+    expect(
+      formatTokenUsageTooltip({
+        inputTokens: 10_200,
+        outputTokens: 3_100,
+        cachedReadTokens: 4_500,
+        thoughtTokens: 900,
+      }),
+    ).toBe('In: 10.2K · Out: 3.1K · Cached: 4.5K · Thought: 900')
+
+    // 2. Active Swarm with mixed token-reporting workers (full tokens + context-only + no usage)
+    const workerFull = makeWorker({
+      id: 'w-tok-1',
+      name: 'backend',
+      harnessId: 'opencode',
+      harnessName: 'OpenCode',
+      turnCount: 2,
+      usage: {
+        inputTokens: 10_000,
+        outputTokens: 3_300,
+        cachedReadTokens: 4_000,
+        thoughtTokens: 900,
+        totalTokens: 14_200,
+        contextUsed: 24_000,
+        contextSize: 200_000,
+      },
+    })
+    const workerPi = makeWorker({
+      id: 'w-tok-2',
+      name: 'qa',
+      harnessId: 'pi',
+      harnessName: 'Pi Coding Agent',
+      transport: 'pi-rpc',
+      state: 'waiting',
+      turnCount: 3,
+      usage: {
+        inputTokens: 20_000,
+        outputTokens: 8_600,
+        totalTokens: 28_600,
+      },
+    })
+    const workerCtxOnly = makeWorker({
+      id: 'w-tok-3',
+      name: 'reviewer',
+      harnessId: 'dsh-native',
+      harnessName: 'DeepSeek Harness',
+      transport: 'dsh-native',
+      state: 'waiting',
+      turnCount: 1,
+      usage: {
+        contextUsed: 18_000,
+        contextSize: 200_000,
+      },
+    })
+    const workerNoUsage = makeWorker({
+      id: 'w-tok-4',
+      name: 'idle-worker',
+      harnessId: 'opencode',
+      harnessName: 'OpenCode',
+      state: 'waiting',
+      turnCount: 0,
+      usage: undefined,
+    })
+
+    const swarmWithTokens = makeSwarm({
+      id: 'swarm-tok',
+      sessionId: 'sess-tok',
+      title: 'Token Tracked Swarm',
+      workers: [workerFull, workerPi, workerCtxOnly, workerNoUsage],
+      pendingPermissions: [],
+      usage: {
+        inputTokens: 30_000,
+        outputTokens: 11_900,
+        cachedReadTokens: 4_000,
+        thoughtTokens: 900,
+        totalTokens: 42_800,
+      },
+    })
+
+    const { rpc } = createFakeSwarmRpc({ swarms: [swarmWithTokens] })
+    const store = new SwarmClientStore(rpc)
+
+    activeContainer = document.createElement('div')
+    document.body.appendChild(activeContainer)
+    activeRoot = createRoot(activeContainer)
+
+    await act(async () => {
+      activeRoot?.render(
+        <div>
+          <SwarmDashboardView store={store} sessionId="sess-tok" />
+          <WorkerDrilldownTab store={store} swarmId="swarm-tok" workerId="w-tok-1" />
+          <GlobalSwarmsPanel store={store} />
+        </div>,
+      )
+    })
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    // SwarmDashboardView overview aggregate pill & tooltip
+    const totalPill = activeContainer.querySelector<HTMLElement>('[data-swarm-total-tokens]')
+    expect(totalPill?.textContent).toContain('Workers: 42.8K tok')
+    expect(totalPill?.title).toContain('In: 30K')
+    expect(totalPill?.title).toContain('Out: 11.9K')
+    expect(totalPill?.title).toContain('Cached: 4K')
+    expect(totalPill?.title).toContain('Thought: 900')
+
+    // Live Roster per-worker badges (including ctx-only fallback and omission of zero/undefined)
+    expect(activeContainer.querySelector('[data-swarm-worker-tokens="w-tok-1"]')?.textContent).toContain('14.2K tok')
+    expect(activeContainer.querySelector('[data-swarm-worker-tokens="w-tok-2"]')?.textContent).toContain('28.6K tok')
+    expect(activeContainer.querySelector('[data-swarm-worker-tokens="w-tok-3"]')?.textContent).toContain('ctx 18K/200K')
+    expect(activeContainer.querySelector('[data-swarm-worker-tokens="w-tok-4"]')).toBeNull()
+
+    // WorkerDrilldownTab header token badge
+    const drilldownTokens = activeContainer.querySelector<HTMLElement>('[data-swarm-drilldown-tokens]')
+    expect(drilldownTokens?.textContent).toContain('14.2K tok')
+    expect(drilldownTokens?.title).toContain('In: 10K')
+
+    // Global Control Tower KPI strip (total + per-harness breakdown)
+    const interactionsKpi = activeContainer.querySelector('[data-swarm-kpi="interactions"]')
+    expect(interactionsKpi?.textContent).toContain('42.8K worker tok')
+    const kpiTokenPills = activeContainer.querySelector('[data-swarm-kpi-tokens]')
+    expect(kpiTokenPills?.textContent).toContain('Pi · 28.6K')
+    expect(kpiTokenPills?.textContent).toContain('OpenCode · 14.2K')
+
+    // Super-Agent Directory Card token pill
+    expect(activeContainer.querySelector('[data-swarm-dir-tokens="swarm-tok"]')?.textContent).toContain('42.8K tok')
+
+    // Topology Graph worker sublabel & Coordinator/Worker Inspector
+    const workerNode = activeContainer.querySelector<SVGGElement>('[data-swarm-topo-node="worker:w-tok-1"]')
+    expect(workerNode?.textContent).toContain('OpenCode · 2t · 14.2K')
+    const inspectorCoord = activeContainer.querySelector('[data-swarm-topo-inspector]')
+    expect(inspectorCoord?.textContent).toContain('Workers: 42.8K tok')
+    expect(inspectorCoord?.textContent).toContain('In: 30K')
+
+    await act(async () => {
+      workerNode?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    })
+    const inspectorWorker = activeContainer.querySelector('[data-swarm-topo-inspector]')
+    expect(inspectorWorker?.textContent).toContain('14.2K tok')
+    expect(inspectorWorker?.textContent).toContain('In: 10K · Out: 3.3K · Cached: 4K · Thought: 900')
+
+    // Strictly ZERO currency/cost symbols rendered anywhere
+    const fullText = activeContainer.textContent ?? ''
+    expect(fullText).not.toContain('$')
+    expect(fullText).not.toMatch(/\bUSD\b/i)
+
+    // Verify Chinese (zh) token labels render cleanly with zero currency
+    await act(async () => {
+      activeRoot?.render(
+        <I18nProvider locale="zh">
+          <SwarmDashboardView store={store} sessionId="sess-tok" />
+          <GlobalSwarmsPanel store={store} />
+        </I18nProvider>,
+      )
+    })
+    const zhText = activeContainer.textContent ?? ''
+    expect(zhText).toContain('成员：42.8K tok')
+    expect(zhText).toContain('42.8K 成员 tok')
+    expect(zhText).toContain('上下文 18K/200K')
+    expect(zhText).not.toContain('$')
 
     store.dispose()
   })

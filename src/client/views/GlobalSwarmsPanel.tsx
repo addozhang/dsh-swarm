@@ -18,6 +18,7 @@ import type {
 import type { SettingsSubtab, SwarmClientStore } from '../store.ts'
 import { Button, StateDot, Tag } from '../dsh-bridge/atoms.tsx'
 import { useI18n } from '../i18n/context.tsx'
+import { formatTokenCount, formatTokenUsageTooltip } from './format.ts'
 import { shortHarnessLabel } from './HarnessComposerSeat.tsx'
 import { PermissionRequestCard, workerStateToDot } from './SwarmDashboardView.tsx'
 import { SwarmTopologyGraph } from './SwarmTopologyGraph.tsx'
@@ -33,6 +34,7 @@ function deriveFallbackOverview(
   swarms: readonly import('../../core/harness/types.ts').SwarmSnapshot[],
 ): { readonly totals: SwarmOverviewTotals; readonly entries: readonly SwarmOverviewEntry[] } {
   const workersByHarness: Record<string, number> = {}
+  const tokensByHarness: Record<string, number> = {}
   let activeSwarms = 0
   let completedSwarms = 0
   let totalWorkers = 0
@@ -40,22 +42,42 @@ function deriveFallbackOverview(
   let waitingWorkers = 0
   let pendingPermissions = 0
   let totalMessages = 0
+  let totalTokens = 0
 
   const entries: SwarmOverviewEntry[] = swarms.map((swarm) => {
     if (swarm.status === 'running') activeSwarms += 1
     if (swarm.status === 'completed') completedSwarms += 1
     pendingPermissions += swarm.pendingPermissions.length
     totalMessages += swarm.boardHead
+    let workerTokenSum = 0
     for (const w of swarm.workers) {
       totalWorkers += 1
       if (w.state === 'working' || w.state === 'spawning') workingWorkers += 1
       if (w.state === 'waiting') waitingWorkers += 1
       workersByHarness[w.harnessId] = (workersByHarness[w.harnessId] ?? 0) + 1
+      const wTok =
+        typeof w.usage?.totalTokens === 'number' &&
+        Number.isFinite(w.usage.totalTokens) &&
+        w.usage.totalTokens > 0
+          ? w.usage.totalTokens
+          : 0
+      if (wTok > 0) {
+        workerTokenSum += wTok
+        tokensByHarness[w.harnessId] = (tokensByHarness[w.harnessId] ?? 0) + wTok
+      }
     }
+    const entryTokens =
+      typeof swarm.usage?.totalTokens === 'number' &&
+      Number.isFinite(swarm.usage.totalTokens) &&
+      swarm.usage.totalTokens > 0
+        ? swarm.usage.totalTokens
+        : workerTokenSum
+    totalTokens += entryTokens
     return {
       swarm,
       messageCount: swarm.boardHead,
       doneCount: 0,
+      totalTokens: entryTokens,
       edges: swarm.workers.map((w) => ({
         id: `coord->${w.name}`,
         from: 'coordinator',
@@ -79,7 +101,9 @@ function deriveFallbackOverview(
       pendingPermissions,
       totalMessages,
       totalDone: 0,
+      totalTokens,
       workersByHarness,
+      tokensByHarness,
     },
     entries,
   }
@@ -137,6 +161,14 @@ export function GlobalSwarmsPanel({
     () =>
       Object.entries(overview.totals.workersByHarness).sort((a, b) => b[1] - a[1]),
     [overview.totals.workersByHarness],
+  )
+
+  const tokenHarnessBreakdown = useMemo(
+    () =>
+      Object.entries(overview.totals.tokensByHarness ?? {})
+        .filter(([, count]) => count > 0)
+        .sort((a, b) => b[1] - a[1]),
+    [overview.totals.tokensByHarness],
   )
 
   const { totals, entries } = overview
@@ -208,7 +240,19 @@ export function GlobalSwarmsPanel({
           </div>
           <span className="dsh-swarm-kpi-card__sub">
             {t('tower.kpi.interactionsSub', { done: totals.totalDone })}
+            {totals.totalTokens > 0
+              ? ` · ${t('tower.kpi.workerTokens', { count: formatTokenCount(totals.totalTokens) })}`
+              : ''}
           </span>
+          {tokenHarnessBreakdown.length > 0 && (
+            <div className="dsh-swarm-kpi-card__pills" data-swarm-kpi-tokens="">
+              {tokenHarnessBreakdown.map(([harnessId, tokens]) => (
+                <Tag key={harnessId} tone="quiet">
+                  {shortHarnessLabel(harnessById.get(harnessId), harnessId)} · {formatTokenCount(tokens)}
+                </Tag>
+              ))}
+            </div>
+          )}
         </div>
 
         <div
@@ -340,12 +384,25 @@ export function GlobalSwarmsPanel({
                         {t(`swarm.status.${swarm.status}`)}
                       </Tag>
                     </div>
-                    <Tag tone="quiet">
-                      {t('tower.directory.msgsDone', {
-                        messages: entry.messageCount,
-                        done: entry.doneCount,
-                      })}
-                    </Tag>
+                    <div className="dsh-swarm-dir-card__stats">
+                      <Tag tone="quiet">
+                        {t('tower.directory.msgsDone', {
+                          messages: entry.messageCount,
+                          done: entry.doneCount,
+                        })}
+                      </Tag>
+                      {entry.totalTokens > 0 && (
+                        <span
+                          className="dsh-swarm-token-badge"
+                          data-swarm-dir-tokens={swarm.id}
+                          title={formatTokenUsageTooltip(swarm.usage, t)}
+                        >
+                          <Tag tone="quiet">
+                            {t('tokens.compact', { count: formatTokenCount(entry.totalTokens) })}
+                          </Tag>
+                        </span>
+                      )}
+                    </div>
                   </div>
 
                   {swarm.goal.trim() !== '' && (

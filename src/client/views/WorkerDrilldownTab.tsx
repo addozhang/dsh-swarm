@@ -12,7 +12,11 @@ import { useEffect, useMemo, useState, useSyncExternalStore } from 'react'
 import type { SwarmClientStore } from '../store.ts'
 import { Button, DiffBlock, StateDot, Tag } from '../dsh-bridge/atoms.tsx'
 import { useI18n } from '../i18n/context.tsx'
-import { formatModelDisplayLabel } from './format.ts'
+import {
+  formatModelDisplayLabel,
+  formatTokenUsageSummary,
+  formatTokenUsageTooltip,
+} from './format.ts'
 import { shortHarnessLabel } from './HarnessComposerSeat.tsx'
 import {
   PermissionRequestCard,
@@ -101,6 +105,8 @@ export function WorkerDrilldownTab({
 
   const harnessLabel = shortHarnessLabel(harnessSummary, worker.harnessId)
   const isAlive = worker.state !== 'killed'
+  const workerTokenSummary = formatTokenUsageSummary(worker.usage, t)
+  const workerTokenTooltip = formatTokenUsageTooltip(worker.usage, t)
 
   return (
     <div className="dsh-swarm-drilldown" data-swarm-worker-drilldown={worker.id}>
@@ -152,6 +158,15 @@ export function WorkerDrilldownTab({
           )}
           {worker.isWorktree && worker.worktreeBranch !== undefined && (
             <Tag tone="quiet">⎇ {worker.worktreeBranch}</Tag>
+          )}
+          {workerTokenSummary !== null && (
+            <span
+              className="dsh-swarm-token-badge"
+              data-swarm-drilldown-tokens=""
+              title={workerTokenTooltip}
+            >
+              <Tag tone="quiet">{workerTokenSummary}</Tag>
+            </span>
           )}
         </div>
       </header>
